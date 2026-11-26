@@ -6,49 +6,50 @@ Converts exam **images or PDFs** (Arabic or English, multiple-choice) into **str
 file (image / PDF)  ->  text (OCR or direct PDF text)  ->  questions + 4 choices (+ answer from the answer key)  ->  JSON
 ```
 
-The pipeline never touches the database. It returns (and saves) a JSON object; the Backend decides what to store.
-`department`, `level` and `subject` are **not** part of this JSON – the Backend adds them when saving.
+The pipeline never touches the database and uses **no LLM** – it is rule-based. It returns (and saves) a JSON object;
+the Backend decides what to store. `department`, `level` and `subject` are **not** part of this JSON – the Backend
+adds them when saving (it knows them from the subject page the user uploaded from).
 
 ---
 
 ## 1. Requirements
 
-- Windows, Python 3.10 (via Miniforge/conda)
-- [Ollama](https://ollama.com) (local LLM, free, no API key) – used only as a fallback for layouts the rules cannot parse
-- Optional: NVIDIA GPU. The OCR currently runs on CPU, which is enough for testing.
+- Python 3.10
+- Everything installs with `pip` (no external programs, works on Linux)
+- NVIDIA GPU recommended (about 20–25 s for a 6-page PDF). Without a GPU it still works, but slower.
 
 ## 2. Installation
 
-Run everything in **Miniforge Prompt**.
+With an NVIDIA GPU:
 
 ```bash
-conda env create -f environment.yml
-conda activate qbank-ai
+pip install -r requirements.txt
 ```
 
-If `environment.yml` fails, create the environment by hand:
+Without a GPU:
 
 ```bash
-conda create -n qbank-ai python=3.10 -y
-conda activate qbank-ai
-conda install -c conda-forge pymupdf pillow numpy python-dotenv pytest -y
-python -m pip install paddlepaddle==3.2.0 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
-python -m pip install paddleocr ollama
+pip install -r requirements-cpu.txt
 ```
 
-Then install Ollama from ollama.com and download the model once:
+Do **not** install `paddlepaddle` and `paddlepaddle-gpu` together. Libraries used: `paddlepaddle(-gpu)==3.2.0`,
+`paddleocr==3.7.0`, `paddlex==3.7.2`, `pymupdf`. Everything else is installed automatically as a dependency.
+
+**First run:** PaddleOCR downloads its models (hundreds of MB) and caches them (`~/.paddlex`), so the machine needs
+internet access the first time. If the connectivity check hangs, set this first:
 
 ```bash
-ollama pull qwen2.5:3b
-```
-
-Ollama must be running (tray icon) whenever the pipeline runs.
-
-**First run:** PaddleOCR downloads its models (about 100–200 MB per language) and caches them in
-`C:\Users\<you>\.paddlex`. If the connectivity check hangs, run this first (PowerShell):
-
-```powershell
+# Windows PowerShell
 $env:PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="True"
+# Linux
+export PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
+```
+
+On a headless Linux server, if you get `libGL.so.1` errors:
+
+```bash
+pip uninstall -y opencv-contrib-python
+pip install opencv-contrib-python-headless==4.10.0.84
 ```
 
 ## 3. Usage
@@ -61,14 +62,17 @@ Run from the `ai_pipeline` folder.
 python -m src.pipeline path/to/file.pdf en        # English file
 python -m src.pipeline path/to/file.jpg ar        # Arabic file
 python -m src.pipeline path/to/folder en          # every image/PDF in a folder
+python -m src.pipeline path/to/file.pdf en raw    # also include the raw page text (debugging)
 ```
 
-The language is `en`, `ar` or `auto` (`auto` runs both OCR models and is slower – prefer `en`/`ar`).
+The language is `en`, `ar` or `auto` (`auto` runs both OCR models and is about twice as slow – prefer `en`/`ar`).
 Output is written to `output/<file name>.json`.
 
-To re-run only the question-extraction step on an existing JSON (no OCR):
+To re-run only the question-extraction step on an existing JSON (no OCR), the JSON must contain `pages`,
+so create it with `raw` first:
 
 ```bash
+python -m src.pipeline "tests/samples/file.pdf" en raw
 python -m src.restructure "output/file.json"
 ```
 
@@ -77,11 +81,17 @@ python -m src.restructure "output/file.json"
 ```python
 from src.pipeline import run_pipeline
 
-result = run_pipeline("uploads/midterm.pdf", lang="ar")   # returns a dict
+result = run_pipeline("uploads/midterm.pdf", lang="ar", output_path=f"tmp/{job_id}.json")   # returns a dict
+questions = result["questions"]
 ```
 
-`run_pipeline(file_path, lang="auto", output_path=None, use_gpu=True)` never raises on bad input; problems are
-reported in `errors`. It also saves the JSON to `output/` (or `output_path`). Supported files: `.jpg .jpeg .png .bmp .webp .pdf`.
+`run_pipeline(file_path, lang="auto", output_path=None, use_gpu=True, include_raw=False)` never raises on bad input;
+problems are reported in `errors`. It saves the JSON to `output/` (or `output_path`) and also returns it as a dict, so the
+Backend does not need to read the file. Supported files: `.jpg .jpeg .png .bmp .webp .pdf`.
+
+Call it from inside the Backend process (not a new `python -m` per request): the OCR models load once and are reused.
+Processing takes ~20–25 s, so run it as a background job and let the site poll for the result.
+Without a GPU pass `use_gpu=False`.
 
 ## 4. Output format
 
@@ -89,9 +99,6 @@ reported in `errors`. It also saves the JSON to `output/` (or `output_path`). Su
 {
   "status": "success",
   "source_file": "midterm.pdf",
-  "pages": [
-    { "page": 1, "raw_text": "1. Which of the following ...", "ocr_confidence": 0.97 }
-  ],
   "questions": [
     {
       "question": "Which of the following is a supervised learning algorithm?",
@@ -107,17 +114,23 @@ reported in `errors`. It also saves the JSON to `output/` (or `output_path`). Su
 }
 ```
 
+With `include_raw=True` (or `raw` on the command line) the JSON also has
+`"pages": [{"page": 1, "raw_text": "...", "ocr_confidence": 0.97}]`.
+
 | Field | Meaning |
 |---|---|
 | `status` | `success`, `partial` (some step failed) or `failed` (nothing usable; see `errors`) |
-| `pages[].raw_text` | text read from each page |
-| `pages[].ocr_confidence` | OCR confidence 0–1, or `null` when the PDF page had real text |
 | `questions[].choices` | exactly 4 strings (empty only when `issues` contains `parse_failed`) |
-| `questions[].correct_answer` | one of the choices, or `""` when unknown |
+| `questions[].correct_answer` | one of the choices, or `""` when unknown (most exams have no printed answer key) |
+| `questions[].page` | page where the question starts |
+| `questions[].confidence` | OCR confidence 0–1, or `null` when the PDF page had real text |
 | `questions[].needs_review` | `true` when `issues` is not empty |
-| `errors[]` | `{file, stage, message}` objects |
+| `errors[]` | `{file, stage, message}` objects. If no multiple-choice question is found: `stage: "structuring"`, `"no multiple-choice questions found"` |
 
-**Rule for the Backend: do not publish a question with `needs_review: true` before an admin reviews it.**
+**Rules for the Backend:**
+- Do not publish a question with `needs_review: true` before an admin reviews it.
+- Most exams have no answer key, so `correct_answer` will usually be empty: the UI must let the admin pick the right answer.
+- Duplicate detection is only inside one file (e.g. exam Model A and Model B). Detecting duplicates across files of the same subject is the Backend's job.
 
 ### `issues` values
 
@@ -125,8 +138,8 @@ reported in `errors`. It also saves the JSON to `output/` (or `output_path`). Su
 |---|---|
 | `no_answer` | no answer key in the file, or this question's answer was not readable |
 | `low_ocr_confidence` | OCR confidence below 0.80 |
-| `choices_not_in_text` | a choice does not appear in the page text (possible OCR error or invented text) |
-| `bad_choices` | not exactly 4 different choices |
+| `choices_not_in_text` | a choice does not appear in the page text (possible OCR error) |
+| `bad_choices` | not exactly 4 different choices (e.g. OCR missed a choice) |
 | `empty_question` / `short_question` | question text missing or too short |
 | `duplicate_question` | same question text appears twice in the file |
 | `answer_key_mismatch` | the answer key has a different number of answers than questions found, so no answer was applied |
@@ -135,13 +148,16 @@ reported in `errors`. It also saves the JSON to `output/` (or `output_path`). Su
 ## 5. How it works
 
 1. **Read the file.** Image: OCR. PDF: pages with real text are read directly; scanned pages and any page containing
-   Arabic are rendered to an image and OCR'd (direct Arabic text extraction loses letters such as the *lam* in *lam-alef*).
-2. **OCR** (PaddleOCR) groups words into lines, in reading order (right-to-left for Arabic).
-3. **Structure** all pages together (a question may continue on the next page):
-   - Arabic papers with choices `أ ب ج د` – rules
-   - numbered papers with choices `A B C D` – rules
-   - papers without numbering – short-line rules
-   - anything else – local LLM (Ollama), with every choice checked against the page text
+   Arabic are rendered to an image (capped at 3500 px on the longest side) and OCR'd, because direct Arabic text
+   extraction loses letters such as the *lam* in *lam-alef*.
+2. **OCR** (PaddleOCR) groups words into lines in reading order (right-to-left for Arabic) and marks wide gaps with tabs,
+   so choices placed side by side stay separate.
+3. **Structure** all pages together (a question may continue on the next page), with rules only:
+   - Arabic papers with choices `أ ب ج د`
+   - papers with choices `A B C D` (or `a. b. c. d.`): read as a stream – every 4 choices make a question; handles scrambled
+     choice order, lost question numbers, stray labels, and headers/footers
+   - papers without numbering or letters – short-line rules
+   - anything else (essays, code, tables, forms) is ignored
 4. **Answer key.** A section titled `Answer Key`, `Answers:`, `الإجابات`, `مفتاح`... is parsed (`1-B`, `1. B`, `1-ب`, `ب-1`)
    and applied by question order. Answers are **never guessed**; without a key `correct_answer` stays empty.
 
@@ -154,17 +170,19 @@ ai_pipeline/
     ingestion/pdf_extractor.py     PDF pages -> text or OCR
     extraction/structurer.py       text -> questions, answer key, issues
     pipeline.py                    run_pipeline() and the command line
-    restructure.py                 re-run the question step on an existing JSON
+    restructure.py                 re-run the question step on an existing JSON (needs "pages")
   tests/samples/                   sample English files
   tests/samples_ar/                sample Arabic files
   output/                          generated JSON (not committed)
+requirements.txt                   GPU install
+requirements-cpu.txt               CPU install
 ```
 
 ## 7. Known limits
 
 - Answer keys in table form (numbers in one row, letters in the next) and tick marks beside choices are not read.
 - Arabic OCR is weaker on low-quality photos: expect `low_ocr_confidence` and `choices_not_in_text`.
-- Watermarks and underlines can add stray characters or remove blanks from questions; the admin review catches these.
-- The local model (`qwen2.5:3b`) is small. Layouts handled by rules are reliable; the LLM fallback may miss or alter questions
-  (this is why every LLM choice is checked against the page text). Change `MODEL` in `structurer.py` to try a larger model.
-- OCR runs on CPU; GPU support is optional and not required.
+- Watermarks, underlines and noisy scans can add stray characters, drop a choice, or lose a question's text; such
+  questions get `bad_choices` or `empty_question` and need admin review.
+- Only 4-choice multiple-choice questions are extracted (true/false, fill-in-the-blank and essay questions are ignored).
+- Different layouts can still fail; rules were tuned on the sample exams. New layouts may need a small rule change.
